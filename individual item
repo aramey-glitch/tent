@@ -1,0 +1,2544 @@
+// Error handling for component loading issues
+try {
+  $w.onReady(function() {});
+} catch (e) {}
+
+// Suppress known component errors
+(function() {
+  'use strict';
+  const originalError = console.error;
+  console.error = function(...args) {
+    const message = args.join(' ');
+    if (message.includes('tpaWidgetNative') || 
+        message.includes('Component loader') ||
+        message.includes('noCssComponentUrl')) {
+      return;
+    }
+    originalError.apply(console, args);
+  };
+})();
+
+import wixData from 'wix-data';
+import wixLocation from 'wix-location';
+import wixWindow from "@wix/site-window";
+import * as pricingCalculator from 'backend/pricingCalculator';
+import wixUsers from 'wix-users';
+import { local as wixStorageLocal } from 'wix-storage';
+
+let tentId;
+let tentData;
+let selectedSurcharge = 0;
+let tentAccessories = [];
+let selectedSidewallsByType = { top: 'none', bottom: 'none', left: 'none', right: 'none' };
+let selectedSidewalls = [];
+
+const SIDEWALL_IMAGE_OPTIONS = ['none', 'windows', 'blockout'];
+
+function debugPricing(stage, data) {
+  console.log(`[PRICING DEBUG] ${stage}:`, data);
+}
+
+// Helper function to safely get Wix elements
+function getWixElement(selector) {
+  try {
+    const element = $w(selector);
+    if (!element) {
+      return {
+        hide: () => {}, show: () => {}, collapse: () => {}, expand: () => {},
+        onChange: () => {}, onClick: () => {}, value: null, options: [],
+        hidden: true, collapsed: true, disable: () => {}, enable: () => {},
+        text: "", html: "", src: "", tooltip: "", label: "",
+        minDate: null, maxDate: null, _isNullElement: true
+      };
+    }
+    return element;
+  } catch (error) {
+    return {
+      hide: () => {}, show: () => {}, collapse: () => {}, expand: () => {},
+      onChange: () => {}, onClick: () => {}, value: null, options: [],
+      hidden: true, collapsed: true, disable: () => {}, enable: () => {},
+      text: "", html: "", src: "", tooltip: "", label: "",
+      minDate: null, maxDate: null, _isNullElement: true
+    };
+  }
+}
+
+// Safely hide elements and their containers
+function safeHideElements(elementIds) {
+  elementIds.forEach(function(id) {
+    try {
+      const element = $w(id);
+      if (element) {
+        if (typeof element.hide === 'function') element.hide();
+        if (typeof element.collapse === 'function') element.collapse();
+        return;
+      }
+      
+      const wixElement = getWixElement(id);
+      if (wixElement && !wixElement._isNullElement) {
+        if (typeof wixElement.hide === 'function') wixElement.hide();
+        if (typeof wixElement.collapse === 'function') wixElement.collapse();
+      }
+    } catch (error) {}
+  });
+}
+
+// Safely show elements and their containers
+function safeShowElements(elementIds) {
+  elementIds.forEach(function(id) {
+    try {
+      const element = $w(id);
+      if (element) {
+        if (typeof element.expand === 'function') element.expand();
+        if (typeof element.show === 'function') element.show();
+        return;
+      }
+      
+      const wixElement = getWixElement(id);
+      if (wixElement && !wixElement._isNullElement) {
+        if (typeof wixElement.expand === 'function') wixElement.expand();
+        if (typeof wixElement.show === 'function') wixElement.show();
+      }
+    } catch (error) {}
+  });
+}
+
+// Helper functions for sidewall picker visibility
+function showSidewallPicker() {
+  const pickerBox = getWixElement("#sidewallPickerBox");
+  if (!pickerBox._isNullElement) {
+    pickerBox.show();
+    pickerBox.expand();
+  }
+}
+
+function hideSidewallPicker() {
+  const pickerBox = getWixElement("#sidewallPickerBox");
+  if (!pickerBox._isNullElement) {
+    pickerBox.hide();
+    pickerBox.collapse();
+  }
+}
+
+// Encapsulate sidewalls change logic
+const handleSidewallsChange = async () => {
+  const sidewallsDropdown = getWixElement("#sidewalls");
+  const hasSidewalls = !sidewallsDropdown._isNullElement && sidewallsDropdown.value === "With Sidewalls";
+
+  if (hasSidewalls) {
+    updateSelectedSidewallsForPricing();
+    showSidewallPicker();
+  } else {
+    selectedSidewalls = [];
+    hideSidewallPicker();
+  }
+
+  await updateSetupOptionsWithSurcharges();
+  await updateSurchargeDisplay();
+  await checkQuoteReadiness();
+};
+
+$w.onReady(async function () {
+  // Hide all special elements initially
+  const allSpecialElements = [
+    "#sidewalls", "#surfaceAndStakingAllowed", "#setupType", "#text50",
+    "#sidewallDropdownToggle", "#sidewallPickerBox", "#box22",
+    "#sidewallSelector", "#setupTypeAndTotals", "#setupFeeSection",
+    "#setupFeeOption", "#setupFeeText"
+  ];
+  safeHideElements(allSpecialElements);
+
+  // Initialize setup fee options
+  const setupFeeOption = getWixElement("#setupFeeOption");
+  if (!setupFeeOption._isNullElement) {
+    setupFeeOption.options = [
+      { label: "Include setup and takedown service ($3.00 per item)", value: "with-setup" },
+      { label: "No setup service (self setup and takedown)", value: "no-setup" }
+    ];
+    setupFeeOption.value = "with-setup";
+    setupFeeOption.onChange(async () => {
+      await updateSurchargeDisplay();
+      await checkQuoteReadiness();
+    });
+  }
+
+  // Get path segments for tent ID
+  const pathSegments = wixLocation.path;
+
+  // Load stored global dates
+  await loadGlobalDates();
+
+  // Load tent data if ID is available
+  if (pathSegments.length >= 1) {
+    tentId = pathSegments[pathSegments.length - 1];
+    await loadTentData(tentId);
+    
+    // Set minimum delivery date
+    const minDeliveryDate = await getMinimumAllowedDeliveryDate();
+    const deliverDate = getWixElement("#deliverDate");
+    if (!deliverDate._isNullElement) {
+      deliverDate.minDate = minDeliveryDate;
+    }
+  } else {
+    const addToEvent = getWixElement("#addToEvent");
+    addToEvent.disable();
+    
+    const deliverDate = getWixElement("#deliverDate");
+    if (!deliverDate._isNullElement) {
+      const minDeliveryDate = await getMinimumAllowedDeliveryDate();
+      deliverDate.minDate = minDeliveryDate;
+    }
+    return;
+  }
+
+  // Initialize button state
+  const addToEvent = getWixElement("#addToEvent");
+  addToEvent.disable();
+  addToEvent.label = "Configure Item";
+
+  // Set up event handlers
+  setupEventHandlers();
+
+  // Initialize sidewall dropdown
+  const sidewalls = getWixElement("#sidewalls");
+  if (!sidewalls._isNullElement && !sidewalls.value) {
+    sidewalls.value = "No Sidewalls";
+  }
+
+  // Load stored quote data if available
+  if (tentData) {
+    await loadStoredQuoteData(tentId);
+  }
+
+  // Initial calculations
+  await updateSurchargeDisplay();
+  await checkQuoteReadiness();
+  
+  // Update quote item count
+  await updateQuoteItemCount();
+  
+  // Initialize View Quote button
+  initViewQuoteButton();
+  
+// Ensure setup fee options are properly initialized for chairs/tables
+if (tentData && Array.isArray(tentData.category) && 
+    (tentData.category.some(cat => cat.toLowerCase().includes('chair')) || 
+     tentData.category.some(cat => cat.toLowerCase().includes('table')))) {
+  setupChairTableElements();
+  
+  // Force visibility of setup fee elements
+  safeShowElements([
+    "#setupFeeSection",
+    "#setupFeeOption",
+    "#setupFeeText"
+  ]);
+}
+
+  // Enforce element visibility based on item type
+  enforceElementVisibility();
+  
+  // Add enforcement after a delay to ensure visibility
+  setTimeout(enforceElementVisibility, 1000);
+  
+  // Force show essential elements
+  safeShowElements([
+    "#deliverDate", "#pickupDate", "#quantity", "#addToEvent", "#itemTotal"
+  ]);
+});
+
+function enforceElementVisibility() {
+  if (!tentData) return;
+  
+  // Improved tent detection - check for "Tent" in category array
+  const isTent = Array.isArray(tentData.category) && 
+    tentData.category.some(cat => cat === "Tent" || cat === "tent");
+    
+  // Improved chair/table detection
+  const isChairOrTable = Array.isArray(tentData.category) && 
+    tentData.category.some(cat => cat === "Chair" || cat === "Table" || 
+                          cat === "chair" || cat === "table");
+  
+  // For tents - ALWAYS show tent-specific elements and hide setup fee
+  if (isTent) {
+    // Hide setup fee elements
+    safeHideElements([
+      "#setupFeeSection", "#setupFeeOption", "#setupFeeText"
+    ]);
+    
+    // Show tent-specific elements
+    safeShowElements([
+      "#sidewalls", "#surfaceAndStakingAllowed", "#setupType", "#text50",
+      "#sidewallDropdownToggle", "#box22", "#sidewallSelector", "#setupTypeAndTotals"
+    ]);
+  }
+  
+  // For chairs/tables - ALWAYS show setup fee elements and hide tent elements
+  else if (isChairOrTable) {
+    // Show setup fee elements
+    safeShowElements([
+      "#setupFeeSection", "#setupFeeOption", "#setupFeeText"
+    ]);
+    
+    // Update setup fee options with proper pricing
+    updateSetupFeeOptions();
+    
+    // Hide tent-specific elements
+    safeHideElements([
+      "#sidewalls", "#surfaceAndStakingAllowed", "#setupType", "#text50",
+      "#sidewallDropdownToggle", "#sidewallPickerBox", "#box22",
+      "#sidewallSelector", "#setupTypeAndTotals"
+    ]);
+  }
+  
+  // For other item types - hide both tent and setup fee elements
+  else {
+    // Hide tent-specific elements
+    safeHideElements([
+      "#sidewalls", "#surfaceAndStakingAllowed", "#setupType", "#text50",
+      "#sidewallDropdownToggle", "#sidewallPickerBox", "#box22",
+      "#sidewallSelector", "#setupTypeAndTotals"
+    ]);
+    
+    // Hide setup fee elements
+    safeHideElements([
+      "#setupFeeSection", "#setupFeeOption", "#setupFeeText"
+    ]);
+  }
+  
+  // Show essential elements for all item types
+  safeShowElements([
+    "#deliverDate", "#pickupDate", "#quantity", "#addToEvent", "#itemTotal"
+  ]);
+}
+
+// Save current item data to session storage
+function saveItemDataToSession() {
+  if (tentData && tentId) {
+    try {
+      const dataToStore = {
+        tentId: tentId,
+        tentData: tentData,
+        selectedSidewallsByType: selectedSidewallsByType,
+        selectedSidewalls: selectedSidewalls,
+        selectedSurcharge: selectedSurcharge,
+        timestamp: new Date().getTime()
+      };
+      wixStorageLocal.setItem('currentItemData', JSON.stringify(dataToStore));
+    } catch (err) {}
+  }
+}
+
+// Load item data from session storage
+async function loadItemDataFromSession() {
+  try {
+    const storedData = wixStorageLocal.getItem('currentItemData');
+    if (!storedData) return false;
+    
+    const parsedData = JSON.parse(storedData);
+    
+    // Check if data is for current item and not too old (30 minutes)
+    const isCurrentItem = parsedData.tentId === tentId;
+    const isFresh = (new Date().getTime() - parsedData.timestamp) < (30 * 60 * 1000);
+    
+    if (isCurrentItem && isFresh) {
+      tentData = parsedData.tentData;
+      selectedSidewallsByType = parsedData.selectedSidewallsByType;
+      selectedSidewalls = parsedData.selectedSidewalls;
+      selectedSurcharge = parsedData.selectedSurcharge;
+      return true;
+    }
+    
+    return false;
+  } catch (err) {
+    return false;
+  }
+}
+
+async function loadGlobalDates() {
+  const storedDeliveryDate = wixStorageLocal.getItem('globalDeliveryDate');
+  const storedPickupDate = wixStorageLocal.getItem('globalPickupDate');
+  const deliverDateElement = getWixElement("#deliverDate");
+  const pickupDateElement = getWixElement("#pickupDate");
+  
+  // Set minimum allowed delivery date (tomorrow)
+  const minDeliveryDate = await getMinimumAllowedDeliveryDate();
+  
+  if (!deliverDateElement._isNullElement) {
+    deliverDateElement.minDate = minDeliveryDate;
+  }
+
+  // Case 1: User has previously selected dates - use those
+  if (storedDeliveryDate && storedPickupDate) {
+    try {
+      const deliveryDate = new Date(storedDeliveryDate);
+      const pickupDate = new Date(storedPickupDate);
+
+      if (!isNaN(deliveryDate.getTime()) && !isNaN(pickupDate.getTime())) {
+        if (!deliverDateElement._isNullElement) {
+          deliverDateElement.value = deliveryDate;
+        }
+        
+        if (!pickupDateElement._isNullElement) {
+          pickupDateElement.value = pickupDate;
+        }
+      } else {
+        // Invalid stored dates - set defaults
+        setDefaultDates(deliverDateElement, pickupDateElement, minDeliveryDate);
+      }
+    } catch (e) {
+      // Error parsing stored dates - set defaults
+      setDefaultDates(deliverDateElement, pickupDateElement, minDeliveryDate);
+    }
+  } 
+  // Case 2: No previously selected dates - set defaults
+  else {
+    setDefaultDates(deliverDateElement, pickupDateElement, minDeliveryDate);
+  }
+  
+  // Set pickup date constraints based on delivery date
+  if (!deliverDateElement._isNullElement && !pickupDateElement._isNullElement && 
+      deliverDateElement.value) {
+    const minPickupDate = new Date(deliverDateElement.value);
+    minPickupDate.setDate(minPickupDate.getDate() + 1);
+    pickupDateElement.minDate = minPickupDate;
+  }
+}
+
+// Helper function to set default dates (tomorrow and day after tomorrow)
+function setDefaultDates(deliverDateElement, pickupDateElement, minDeliveryDate) {
+  // Only set defaults if elements exist and don't already have values
+  if (!deliverDateElement._isNullElement && !deliverDateElement.value) {
+    // Set delivery date to tomorrow (minDeliveryDate)
+    deliverDateElement.value = minDeliveryDate;
+  }
+  
+  if (!pickupDateElement._isNullElement && !pickupDateElement.value) {
+    // Set pickup date to day after tomorrow
+    const defaultPickupDate = new Date(minDeliveryDate);
+    defaultPickupDate.setDate(defaultPickupDate.getDate() + 1);
+    pickupDateElement.value = defaultPickupDate;
+  }
+}
+
+function setupEventHandlers() {
+  // Setup surface type change
+  const setupSurfaceType = getWixElement("#setupSurfaceType");
+  if (!setupSurfaceType._isNullElement) {
+    setupSurfaceType.onChange(async () => {
+      await updateSetupOptionsWithSurcharges();
+      await updateSurchargeDisplay();
+      await checkQuoteReadiness();
+    });
+  }
+
+  // Staking allowed change
+  const stakingAllowed = getWixElement("#stakingAllowed");
+  if (!stakingAllowed._isNullElement) {
+    stakingAllowed.onChange(async () => {
+      const minDeliveryDate = await getMinimumAllowedDeliveryDate();
+      const deliverDate = getWixElement("#deliverDate");
+      if (!deliverDate._isNullElement) {
+        deliverDate.minDate = minDeliveryDate;
+      }
+      
+      await updateSetupOptionsWithSurcharges();
+      await updateSurchargeDisplay();
+      await checkQuoteReadiness();
+    });
+  }
+
+  // Setup type change
+  const setupType = getWixElement("#setupType");
+  if (!setupType._isNullElement) {
+    setupType.onChange(async () => {
+      await updateSurchargeDisplay();
+      await checkQuoteReadiness();
+    });
+  }
+
+  // Date picker handlers
+  const deliverDate = getWixElement("#deliverDate");
+  if (!deliverDate._isNullElement) {
+    deliverDate.onChange(async (event) => {
+      await handleDeliveryDateChange(event);
+    });
+  }
+
+  // Pickup date change
+  const pickupDate = getWixElement("#pickupDate");
+  if (!pickupDate._isNullElement) {
+    pickupDate.onChange(async (event) => {
+      await handlePickupDateChange(event);
+    });
+  }
+
+  // Sidewalls dropdown
+  const sidewalls = getWixElement("#sidewalls");
+  if (!sidewalls._isNullElement) {
+    sidewalls.onChange(handleSidewallsChange);
+  }
+
+  // Quantity change
+  const quantity = getWixElement("#quantity");
+  if (!quantity._isNullElement) {
+    quantity.onChange(async () => {
+      await updateSurchargeDisplay();
+      await checkQuoteReadiness();
+    });
+  }
+
+  // Button clicks
+  const addToEventButton = getWixElement("#addToEvent");
+  if (!addToEventButton._isNullElement) {
+    addToEventButton.onClick(function() {
+      addToEventHandler();
+    });
+  }
+  
+  // Quote summary navigation
+  const text48 = getWixElement("#text48");
+  if (!text48._isNullElement) {
+    text48.onClick(() => wixLocation.to("/quote-summary"));
+  }
+  
+  // Setup fee option change
+  const setupFeeOption = getWixElement("#setupFeeOption");
+  if (!setupFeeOption._isNullElement) {
+    setupFeeOption.onChange(async () => {
+      await updateSurchargeDisplay();
+      await checkQuoteReadiness();
+    });
+  }
+}
+
+async function handleDeliveryDateChange(event) {
+  const selectedDeliveryDate = event.target.value;
+  const pickupDate = getWixElement("#pickupDate");
+  const deliverDate = getWixElement("#deliverDate");
+  
+  if (selectedDeliveryDate) {
+    // Save to global storage for persistence across pages
+    try {
+      wixStorageLocal.setItem('globalDeliveryDate', selectedDeliveryDate.toISOString());
+    } catch (e) {}
+    
+    // Calculate minimum pickup date (day after delivery)
+    const minPickupDate = new Date(selectedDeliveryDate);
+    minPickupDate.setDate(minPickupDate.getDate() + 1);
+    
+    if (!pickupDate._isNullElement) {
+      // Set minimum pickup date constraint
+      pickupDate.minDate = minPickupDate;
+
+      // If pickup date is now before or equal to delivery date, adjust it
+      if (pickupDate.value && 
+          (pickupDate.value < minPickupDate || 
+           pickupDate.value.getTime() === selectedDeliveryDate.getTime())) {
+        pickupDate.value = minPickupDate;
+        
+        // Save updated pickup date to global storage
+        try {
+          wixStorageLocal.setItem('globalPickupDate', minPickupDate.toISOString());
+        } catch (e) {}
+      }
+
+      // Set maximum delivery date based on pickup date
+      if (pickupDate.value && !deliverDate._isNullElement) {
+        const maxDeliveryDate = new Date(pickupDate.value);
+        maxDeliveryDate.setDate(maxDeliveryDate.getDate() - 1);
+        deliverDate.maxDate = maxDeliveryDate;
+      } else if (!deliverDate._isNullElement) {
+        deliverDate.maxDate = null;
+      }
+    }
+  } else if (!pickupDate._isNullElement) {
+    // If delivery date is cleared, remove pickup date constraints
+    pickupDate.minDate = null;
+  }
+
+  // Update pricing and check if quote is ready
+  await updateSurchargeDisplay();
+  await checkQuoteReadiness();
+}
+
+async function handlePickupDateChange(event) {
+  const selectedPickupDate = event.target.value;
+  const deliverDate = getWixElement("#deliverDate");
+  const pickupDate = getWixElement("#pickupDate");
+  
+  if (selectedPickupDate) {
+    // Save to global storage for persistence across pages
+    try {
+      wixStorageLocal.setItem('globalPickupDate', selectedPickupDate.toISOString());
+    } catch (e) {}
+    
+    if (!deliverDate._isNullElement) {
+      // Set maximum delivery date (day before pickup)
+      const maxDeliveryDate = new Date(selectedPickupDate);
+      maxDeliveryDate.setDate(maxDeliveryDate.getDate() - 1);
+      deliverDate.maxDate = maxDeliveryDate;
+
+      // If delivery date is now after or equal to pickup date, adjust it
+      if (deliverDate.value && 
+          (deliverDate.value > maxDeliveryDate || 
+           deliverDate.value.getTime() === selectedPickupDate.getTime())) {
+        deliverDate.value = maxDeliveryDate;
+        
+        // Save updated delivery date to global storage
+        try {
+          wixStorageLocal.setItem('globalDeliveryDate', maxDeliveryDate.toISOString());
+        } catch (e) {}
+      }
+
+      // Set minimum pickup date based on delivery date
+      if (deliverDate.value && !pickupDate._isNullElement) {
+        const minPickupDate = new Date(deliverDate.value);
+        minPickupDate.setDate(minPickupDate.getDate() + 1);
+        pickupDate.minDate = minPickupDate;
+      } else if (!pickupDate._isNullElement) {
+        pickupDate.minDate = null;
+      }
+    }
+  } else if (!deliverDate._isNullElement) {
+    // If pickup date is cleared, remove delivery date constraints
+    deliverDate.maxDate = null;
+  }
+  
+  // Update pricing and check if quote is ready
+  await updateSurchargeDisplay();
+  await checkQuoteReadiness();
+}
+
+async function getMinimumAllowedDeliveryDate() {
+  // Get today's date with time set to midnight
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  
+  // Set minimum date to tomorrow
+  const minDate = new Date(today);
+  minDate.setDate(today.getDate() + 1);
+  
+  return minDate;
+}
+
+async function loadTentData(id) {
+  // Try to load from session first
+  const loadedFromSession = await loadItemDataFromSession();
+  if (loadedFromSession) {
+    setupUIFromLoadedData();
+    return;
+  }
+
+  // If not in session, load from database
+  try {
+    // Try different query approaches to find the item
+    let queryResult = null;
+    
+    // First try by urlId
+    let queryResultByUrlId = await wixData.query("Rentables")
+      .eq("urlId", id)
+      .limit(1)
+      .find();
+      
+    if (queryResultByUrlId && queryResultByUrlId.items && queryResultByUrlId.items.length > 0) {
+      queryResult = queryResultByUrlId.items[0];
+    } 
+    // Then try by _id
+    else {
+      try {
+        let queryResultById = await wixData.get("Rentables", id);
+        if (queryResultById) {
+          queryResult = queryResultById;
+        }
+      } catch (idErr) {}
+    }
+    
+    // If still not found, try a more flexible query
+    if (!queryResult) {
+      // Try to find by a slug-like match
+      const normalizedId = id.replace(/-/g, ' ').toLowerCase();
+      let flexibleQuery = await wixData.query("Rentables")
+        .contains("name", normalizedId)
+        .limit(10)
+        .find();
+        
+      if (flexibleQuery && flexibleQuery.items && flexibleQuery.items.length > 0) {
+        // Find the best match
+        const bestMatch = flexibleQuery.items.find(item => 
+          item.name.toLowerCase().includes(normalizedId) ||
+          (item.urlId && item.urlId.toLowerCase().includes(normalizedId))
+        );
+        
+        if (bestMatch) {
+          queryResult = bestMatch;
+        }
+      }
+    }
+
+    if (queryResult) {
+      tentData = queryResult;
+      // Save to session for future page refreshes
+      saveItemDataToSession();
+      
+      // Set up UI based on loaded data
+      setupUIFromLoadedData();
+    } else {
+      handleDataLoadError("Item not found. Please try a different item.");
+    }
+  } catch (err) {
+    handleDataLoadError("Error loading item data. Please try again later.");
+  }
+}
+
+// Helper function to set up UI based on loaded data
+function setupUIFromLoadedData() {
+  // Set basic item info
+  const text5 = getWixElement("#text5");
+  const text44 = getWixElement("#text44");
+  const text4 = getWixElement("#text4");
+  const text3 = getWixElement("#text3");
+  
+  if (!text5._isNullElement) text5.text = tentData.name || "Item Title";
+  if (!text44._isNullElement) text44.text = tentData.name || "Item Title";
+  if (!text4._isNullElement) text4.text = "";
+  if (!text3._isNullElement) text3.html = tentData.description || "<p>No description provided.</p>";
+
+  // Load gallery for all items
+  loadItemGallery();
+  
+  // Better item type detection
+  const isTentCategory = Array.isArray(tentData.category) && 
+    (tentData.category.includes("Tent") || tentData.category.includes("tent"));
+    
+  const isChairCategory = Array.isArray(tentData.category) && 
+    (tentData.category.some(cat => cat.toLowerCase().includes('chair')));
+    
+  const isTableCategory = Array.isArray(tentData.category) && 
+    (tentData.category.some(cat => cat.toLowerCase().includes('table')));
+
+  // Store the item type for later use
+  tentData.itemType = isTentCategory ? "tent" : 
+                    isChairCategory ? "chair" : 
+                    isTableCategory ? "table" : "other";
+
+  if (isTentCategory) {
+    setupTentSpecificElements();
+  } else {
+    setupNonTentElements();
+    
+    // IMPORTANT: Explicitly call setupChairTableElements for chairs/tables
+    if (isChairCategory || isTableCategory) {
+      setupChairTableElements();
+    }
+  }
+  
+  // Enforce correct element visibility based on item type
+  enforceElementVisibility();
+  
+  // Add a delayed enforcement to ensure visibility after all other processes
+  setTimeout(enforceElementVisibility, 500);
+}
+
+// Handle data load errors gracefully
+function handleDataLoadError(message) {
+  const addToEvent = getWixElement("#addToEvent");
+  addToEvent.disable();
+  
+  // Display error message to user
+  const itemTotal = getWixElement("#itemTotal");
+  itemTotal.text = message;
+  itemTotal.show();
+  itemTotal.expand();
+  
+  // Show essential elements
+  safeShowElements([
+    "#deliverDate", "#pickupDate", "#quantity", "#gallery2",
+    "#text5", "#text44", "#text3"
+  ]);
+}
+
+async function loadItemGallery() {
+  try {
+    // Use the correct gallery element ID - fix the gallery items format
+    const gallery = getWixElement("#gallery2");
+    if (!gallery._isNullElement && tentData.gallery && Array.isArray(tentData.gallery)) {
+      const galleryImages = tentData.gallery.map(function(img) {
+        return {
+          src: img.src || img,
+          type: "image"
+        };
+      });
+      
+      gallery.items = galleryImages;
+    } else if (!gallery._isNullElement && tentData.image) {
+      // Fallback to single image if gallery doesn't exist
+      gallery.items = [{
+        src: tentData.image,
+        type: "image"
+      }];
+    }
+  } catch (error) {}
+}
+
+// Function to update setup fee radio options based on item type
+function updateSetupFeeOptions() {
+  const setupFeeOption = getWixElement("#setupFeeOption");
+  if (setupFeeOption._isNullElement) return;
+  
+  // Get item-specific details
+  const isChair = Array.isArray(tentData.category) && 
+    tentData.category.some(cat => cat.toLowerCase().includes('chair'));
+  
+  const isTable = Array.isArray(tentData.category) && 
+    tentData.category.some(cat => cat.toLowerCase().includes('table'));
+  
+  let setupFeeAmount = 3.00; // Default
+  let itemTypeText = "item";
+  
+  // Determine appropriate fee and text
+  if (isChair) {
+    setupFeeAmount = 2.00;
+    itemTypeText = "chair";
+  } else if (isTable) {
+    setupFeeAmount = 5.00;
+    itemTypeText = "table";
+  }
+  
+  // Override with CMS values if available
+  if (tentData.setupFeeAmount) {
+    setupFeeAmount = tentData.setupFeeAmount;
+  }
+  
+  if (tentData.setupFeeItemType) {
+    itemTypeText = tentData.setupFeeItemType;
+  }
+  
+    // Set radio button options with clear pricing
+    const newOptions = [
+      { 
+        label: `Include setup and takedown service ($${setupFeeAmount.toFixed(2)} per ${itemTypeText})`, 
+        value: "with-setup" 
+      },
+      { 
+        label: "No setup service (self setup and takedown)", 
+        value: "no-setup" 
+      }
+    ];
+    
+    setupFeeOption.options = newOptions;
+    
+    // Set default selection to "with setup"
+    setupFeeOption.value = "with-setup";
+  }
+  
+  // Function to check if setup fee is selected
+  function isSetupFeeSelected() {
+    const setupFeeOption = getWixElement("#setupFeeOption");
+    
+    // If the radio button doesn't exist or has no value, check if we're on a chair/table page
+    if (setupFeeOption._isNullElement || !setupFeeOption.value) {
+      // Default to true for chairs/tables if the radio doesn't exist
+      const isChairOrTable = Array.isArray(tentData?.category) && 
+        (tentData.category.some(cat => cat.toLowerCase().includes('chair')) ||
+         tentData.category.some(cat => cat.toLowerCase().includes('table')));
+      
+      return isChairOrTable; // Default to true for chairs/tables
+    }
+    
+    return setupFeeOption.value === "with-setup";
+  }
+  
+  function setupDropdownOptions() {
+    // Staking options
+    const stakingAllowed = getWixElement("#stakingAllowed");
+    if (!stakingAllowed._isNullElement) {
+      stakingAllowed.options = [
+        { "label": "Staking Allowed", "value": "Staking Allowed" },
+        { "label": "Staking NOT Allowed", "value": "Staking NOT Allowed" },
+        { "label": "Not Sure if Staking is allowed", "value": "Not Sure" }
+      ];
+  
+      // Set default staking value
+      if (!stakingAllowed.value) {
+        if (tentData.stakingAllowed === "Yes") {
+          stakingAllowed.value = "Staking Allowed";
+        } else if (tentData.stakingAllowed === "No") {
+          stakingAllowed.value = "Staking NOT Allowed";
+        } else {
+          stakingAllowed.value = "Not Sure";
+        }
+      }
+    }
+  
+    // Surface type options
+    const setupSurfaceType = getWixElement("#setupSurfaceType");
+    if (!setupSurfaceType._isNullElement) {
+      setupSurfaceType.options = [
+        { "label": "Grass, Dirt, Gravel", "value": "Grass, Dirt, Gravel" },
+        { "label": "Concrete", "value": "Concrete" },
+        { "label": "Asphalt", "value": "Asphalt" }
+      ];
+  
+      if (!setupSurfaceType.value) {
+        setupSurfaceType.value = "";
+      }
+    }
+  
+    // Sidewalls options
+    const sidewalls = getWixElement("#sidewalls");
+    if (!sidewalls._isNullElement) {
+      sidewalls.options = [
+        { "label": "No Sidewalls", "value": "No Sidewalls" },
+        { "label": "With Sidewalls", "value": "With Sidewalls" }
+      ];
+    }
+  }
+  
+  async function setupTentSpecificElements() {
+    // Setup dropdowns first
+    setupDropdownOptions();
+  
+    // Show tent-specific elements
+    safeShowElements([
+      "#sidewalls", "#surfaceAndStakingAllowed", "#setupType", "#text50",
+      "#sidewallDropdownToggle", "#box22", "#sidewallSelector", "#setupTypeAndTotals"
+    ]);
+  
+    // Initialize sidewall controls
+    initializeSidewallControls();
+  
+    // Load tent accessories
+    await loadTentAccessories();
+  
+    // Setup tent images if accessories are ready
+    if (tentAccessories.length > 0) {
+      await setupTentImages();
+      setupSidewallImageHandlers();
+    }
+  
+    // Update setup options
+    await updateSetupOptionsWithSurcharges();
+    
+    // Hide setup fee elements for tents
+    safeHideElements([
+      "#setupFeeSection", "#setupFeeOption", "#setupFeeText"
+    ]);
+    
+    // Ensure tent-specific elements are visible
+    enforceElementVisibility();
+  }
+  
+  function setupChairTableElements() {
+    console.log("Setting up chair/table elements");
+    
+    // Show setup fee section for chairs/tables
+    safeShowElements([
+      "#setupFeeSection",
+      "#setupFeeOption",
+      "#setupFeeText"
+    ]);
+    
+    // Get the radio button
+    const setupFeeOption = getWixElement("#setupFeeOption");
+    if (setupFeeOption._isNullElement) {
+      console.error("Setup fee radio button not found");
+      return;
+    }
+    
+    // Determine item type and pricing
+    const isChair = Array.isArray(tentData.category) && 
+      tentData.category.some(cat => cat.toLowerCase().includes('chair'));
+    
+    const isTable = Array.isArray(tentData.category) && 
+      tentData.category.some(cat => cat.toLowerCase().includes('table'));
+    
+    let setupFeeAmount = 3.00; // Default
+    let itemTypeText = "item";
+    
+    if (isChair) {
+      setupFeeAmount = 2.00;
+      itemTypeText = "chair";
+    } else if (isTable) {
+      setupFeeAmount = 5.00;
+      itemTypeText = "table";
+    }
+    
+    // Override with CMS values if available
+    if (tentData.setupFeeAmount) {
+      setupFeeAmount = tentData.setupFeeAmount;
+    }
+    
+    if (tentData.setupFeeItemType) {
+      itemTypeText = tentData.setupFeeItemType;
+    }
+    
+    // Set radio button options
+    try {
+      setupFeeOption.options = [
+        { 
+          label: `Include setup and takedown service ($${setupFeeAmount.toFixed(2)} per ${itemTypeText})`, 
+          value: "with-setup" 
+        },
+        { 
+          label: "No setup service (self setup and takedown)", 
+          value: "no-setup" 
+        }
+      ];
+      
+      // Set default selection
+      setupFeeOption.value = "with-setup";
+      
+      // Make sure it's visible
+      setupFeeOption.show();
+      setupFeeOption.expand();
+      
+      // Add change handler
+      setupFeeOption.onChange(() => {
+        updatePricing();
+        updateSurchargeDisplay();
+      });
+    } catch (error) {
+      console.error("Error setting up radio button:", error);
+    }
+    
+    // Update the pricing display to show setup fee
+    updatePricing();
+    
+    // Force a redraw by toggling visibility
+    setTimeout(() => {
+      const setupFeeSection = getWixElement("#setupFeeSection");
+      if (!setupFeeSection._isNullElement) {
+        setupFeeSection.hide();
+        setTimeout(() => {
+          setupFeeSection.show();
+          setupFeeSection.expand();
+        }, 50);
+      }
+    }, 100);
+  }
+    
+    function setupNonTentElements() {
+      // Hide tent-specific elements
+      safeHideElements([
+        "#sidewalls", "#surfaceAndStakingAllowed", "#setupType", "#text50",
+        "#sidewallDropdownToggle", "#sidewallPickerBox", "#box22",
+        "#sidewallSelector", "#setupTypeAndTotals"
+      ]);
+    
+      // Clear tent-specific values to prevent them from being submitted
+      try {
+        const sidewalls = getWixElement("#sidewalls");
+        const setupSurfaceType = getWixElement("#setupSurfaceType");
+        const stakingAllowed = getWixElement("#stakingAllowed");
+        const setupType = getWixElement("#setupType");
+        
+        if (!sidewalls._isNullElement) sidewalls.value = "";
+        if (!setupSurfaceType._isNullElement) setupSurfaceType.value = "";
+        if (!stakingAllowed._isNullElement) stakingAllowed.value = "";
+        if (!setupType._isNullElement) setupType.value = "";
+      } catch (error) {}
+    
+      // Keep essential elements visible for all rental items
+      safeShowElements([
+        "#deliverDate", "#pickupDate", "#quantity", "#addToEvent", "#itemTotal",
+        "#gallery2", "#text5", "#text44", "#text3"
+      ]);
+    }
+    
+    async function loadTentAccessories() {
+      if (!tentData || !tentData.name) {
+        tentAccessories = [];
+        return;
+      }
+    
+      try {
+        const tentName = tentData.name;
+        const allRelevantAccessories = await wixData.query("TentAccessories")
+          .hasSome("tags", ["sidewall", "tentTop"])
+          .find();
+    
+        tentAccessories = allRelevantAccessories.items.filter(function(acc) {
+          const isCompatible = acc.compatibleTents && acc.compatibleTents.some(function(t) {
+            return t.name === tentName;
+          });
+          return isCompatible;
+        });
+      } catch (err) {
+        tentAccessories = [];
+      }
+    }
+    
+    function getTentHeight(tentSize) {
+      return tentSize === '30x30' ? '9ft' : '8ft';
+    }
+    
+    // Get sidewall accessory
+    function getSidewallAccessory(imageType) {
+      if (!tentData || !tentData.tentWidth || !tentData.tentLength) {
+        return null;
+      }
+      
+      const tentSize = `${tentData.tentWidth}x${tentData.tentLength}`;
+      const tentHeight = getTentHeight(tentSize);
+      let sidewallName = '';
+    
+      if (imageType === 'none') {
+        sidewallName = 'None';
+      } else if (imageType === 'windows') {
+        if (tentSize === '30x30') {
+          sidewallName = `30ft Window Sidewall - ${tentHeight}`;
+        } else if (tentSize.startsWith('20x')) {
+          sidewallName = `20ft Window Sidewall - ${tentHeight}`;
+        }
+      } else if (imageType === 'blockout') {
+        if (tentSize === '30x30') {
+          sidewallName = `30ft Blockout Sidewall - ${tentHeight}`;
+        } else if (tentSize.startsWith('20x')) {
+          sidewallName = `20ft Blockout Sidewall - ${tentHeight}`;
+        }
+      }
+      
+      if (!tentAccessories || !Array.isArray(tentAccessories) || tentAccessories.length === 0) {
+        return null;
+      }
+    
+      const accessory = tentAccessories.find(function(acc) {
+        const nameMatch = acc.name === sidewallName;
+        const compatMatch = acc.compatibleTents && acc.compatibleTents.some(function(t) {
+          return t.name === tentData.name;
+        });
+        return nameMatch && compatMatch;
+      });
+      
+      return accessory || null;
+    }
+    
+    function updateAllSidewallImages() {
+      const sideElements = {
+        top: "#sidewallTop",
+        bottom: "#sidewallBottom", 
+        left: "#sidewallLeft",
+        right: "#sidewallRight"
+      };
+      
+      Object.entries(sideElements).forEach(function(entry) {
+        const side = entry[0];
+        const elementId = entry[1];
+        
+        try {
+          const imageElement = getWixElement(elementId);
+          const accessory = getSidewallAccessory(selectedSidewallsByType[side]);
+          
+          if (!imageElement._isNullElement) {
+            imageElement.src = accessory && accessory.image && accessory.image.src ? accessory.image.src : '';
+            imageElement.tooltip = accessory ? accessory.name : 'No Sidewall';
+          }
+        } catch (error) {}
+      });
+    }
+    
+    function updateSelectedSidewallsForPricing() {
+      selectedSidewalls = [];
+      const sidewalls = getWixElement("#sidewalls");
+      
+      if (!sidewalls._isNullElement && sidewalls.value === "With Sidewalls") {
+        const sides = ['top', 'bottom', 'left', 'right'];
+        
+        sides.forEach(function(side) {
+          const imageType = selectedSidewallsByType[side];
+          if (imageType !== 'none') {
+            const accessory = getSidewallAccessory(imageType);
+            if (accessory && accessory.pricePerPanel > 0 && accessory.panelLength > 0 && accessory.panelHeight > 0) {
+              selectedSidewalls.push({
+                _id: accessory._id,
+                name: accessory.name,
+                pricePerPanel: accessory.pricePerPanel,
+                panelLength: accessory.panelLength,
+                panelHeight: accessory.panelHeight,
+                side: side
+              });
+            }
+          }
+        });
+      }
+    }
+    
+    function getCurrentTentShape() {
+      if (!tentData) return 'square';
+      const width = tentData.tentWidth || 20;
+      const length = tentData.tentLength || 20;
+      return (width === length) ? 'square' : 'rectangle';
+    }
+    
+    function getTentTopImage(tentShape) {
+      if (!tentData || !tentData.name || !tentAccessories) {
+        return '';
+      }
+    
+      const tentName = tentData.name;
+      let searchName = tentShape === 'rectangle' ? "Rectangle Tent Top" : "Square Tent Top";
+    
+      const topImageAccessory = tentAccessories.find(function(acc) {
+        return acc.name === searchName &&
+          acc.compatibleTents &&
+          acc.compatibleTents.some(function(t) {
+            return t.name === tentName;
+          });
+      });
+    
+      return topImageAccessory && topImageAccessory.image && topImageAccessory.image.src ? topImageAccessory.image.src : '';
+    }
+    
+    // Setup tent images
+    async function setupTentImages() {
+      const tentShape = getCurrentTentShape();
+    
+      // Set the center tent top image
+      try {
+        const tentTopElement = getWixElement("#tentTopImage");
+        if (!tentTopElement._isNullElement) {
+          const tentImageUrl = getTentTopImage(tentShape);
+          if (tentImageUrl) {
+            tentTopElement.src = tentImageUrl;
+            tentTopElement.tooltip = `${tentShape} tent top`;
+          }
+        }
+      } catch (error) {}
+    
+      // Initialize sidewall images
+      updateAllSidewallImages();
+      updateSelectedSidewallsForPricing();
+    }
+    
+    // Initialize sidewall controls - sets up the toggle and image handlers
+    function initializeSidewallControls() {
+      // Only initialize if this is a tent
+      const isTentCategory = Array.isArray(tentData?.category) && tentData.category.includes("Tent");
+      
+      if (!isTentCategory) {
+        return;
+      }
+    
+      // Initialize the dropdown toggle
+      initializeSidewallDropdownToggle();
+      
+      // Initially hide the picker
+      hideSidewallPicker();
+    }
+    
+    function initializeSidewallDropdownToggle() {
+      try {
+        const toggleButton = getWixElement("#sidewallDropdownToggle");
+        if (!toggleButton._isNullElement) {
+          toggleButton.onClick(function() {
+            const pickerBox = getWixElement("#sidewallPickerBox");
+            if (!pickerBox._isNullElement && pickerBox.hidden) {
+              pickerBox.show();
+              pickerBox.expand();
+            } else if (!pickerBox._isNullElement) {
+              pickerBox.hide();
+              pickerBox.collapse();
+            }
+          });
+        }
+      } catch (error) {}
+    }
+    
+    // Setup click handlers for sidewall images
+    function setupSidewallImageHandlers() {
+      const sidewallElements = [
+        { side: 'top', elementId: '#sidewallTop' },
+        { side: 'bottom', elementId: '#sidewallBottom' },
+        { side: 'left', elementId: '#sidewallLeft' },
+        { side: 'right', elementId: '#sidewallRight' }
+      ];
+    
+      sidewallElements.forEach(function(item) {
+        try {
+          const imageElement = getWixElement(item.elementId);
+          if (!imageElement._isNullElement) {
+            imageElement.onClick(async function() {
+              await handleSidewallClick(item.side);
+            });
+          }
+        } catch (error) {}
+      });
+    }
+    
+    // Helper function for sidewall clicks
+    async function handleSidewallClick(side) {
+      let currentIndex = SIDEWALL_IMAGE_OPTIONS.indexOf(selectedSidewallsByType[side]);
+      currentIndex = (currentIndex + 1) % SIDEWALL_IMAGE_OPTIONS.length;
+      const nextType = SIDEWALL_IMAGE_OPTIONS[currentIndex];
+    
+      selectedSidewallsByType[side] = nextType;
+      updateAllSidewallImages();
+      await handleSidewallsChange();
+    }
+    
+// Update setup options with surcharges from CMS
+async function updateSetupOptionsWithSurcharges() {
+  try {
+    const setupDropdown = getWixElement("#setupType");
+    if (setupDropdown._isNullElement) return;
+    
+    const stakingAllowed = getWixElement("#stakingAllowed");
+    const setupSurfaceType = getWixElement("#setupSurfaceType");
+    const sidewalls = getWixElement("#sidewalls");
+    
+    const stakingAllowedValue = !stakingAllowed._isNullElement ? stakingAllowed.value : "";
+    const surfaceType = !setupSurfaceType._isNullElement ? setupSurfaceType.value : "";
+    const hasSidewalls = !sidewalls._isNullElement ? sidewalls.value === "With Sidewalls" : false;
+    const isTentCategory = Array.isArray(tentData?.category) && tentData.category.includes("Tent");
+
+    const baseOptions = [
+      { label: "Staked Setup", value: "Staked" },
+      { label: "Ballasted Setup", value: "Ballasted" },
+      { label: "Not Sure", value: "Not Sure" }
+    ];
+
+    let newOptions = [];
+
+    for (let i = 0; i < baseOptions.length; i++) {
+      const option = baseOptions[i];
+      let label = option.label;
+      let surcharge = 0;
+
+      const isStakedOptionAndNotAllowed = (option.value === "Staked" && stakingAllowedValue !== "Staking Allowed");
+
+      if (isTentCategory && tentId && surfaceType && !isStakedOptionAndNotAllowed) {
+        try {
+          // Special handling for "Not Sure" option
+          if (option.value === "Not Sure") {
+            label = "Not Sure (Quote Required)";
+          } else {
+            // Get surcharge from backend for other options
+            surcharge = await pricingCalculator.calculateSurcharge(
+              tentId, 
+              surfaceType, 
+              option.value, 
+              hasSidewalls
+            );
+            
+            label = `${option.label} ($${surcharge.toFixed(2)})`;
+          }
+        } catch (err) {
+          console.error("Error calculating surcharge for option:", err);
+          label = `${option.label} (Error)`;
+        }
+      }
+
+      if (!isStakedOptionAndNotAllowed) {
+        newOptions.push({
+          label: label,
+          value: option.value
+        });
+      }
+    }
+
+    if (setupDropdown && typeof setupDropdown.options !== 'undefined') {
+      setupDropdown.options = newOptions;
+      
+      // Default to Staked Setup if staking is allowed
+      if (stakingAllowedValue === "Staking Allowed" && newOptions.some(opt => opt.value === "Staked")) {
+        setupDropdown.value = "Staked";
+      } else if (setupDropdown.value === "" && newOptions.length > 0) {
+        setupDropdown.value = newOptions[0].value;
+      }
+    }
+  } catch (error) {
+    console.error("Error updating setup options:", error);
+  }
+}
+    
+    // Implement a simple quote store
+    const quoteStore = {
+      // Get items from local storage
+      getQuoteItems: async function() {
+        try {
+          const storedItems = wixStorageLocal.getItem('quoteItems');
+          return storedItems ? JSON.parse(storedItems) : [];
+        } catch (err) {
+          return [];
+        }
+      },
+      
+      // Add or update an item in the quote
+      addOrUpdateQuoteItem: async function(item) {
+        try {
+          const items = await this.getQuoteItems();
+          const existingItemIndex = items.findIndex(function(i) {
+            return i.rentableId === item.rentableId;
+          });
+          
+          if (existingItemIndex >= 0) {
+            items[existingItemIndex] = item;
+          } else {
+            items.push(item);
+          }
+          
+          wixStorageLocal.setItem('quoteItems', JSON.stringify(items));
+          return item;
+        } catch (err) {
+          throw err;
+        }
+      },
+      
+      // Get the total number of items in the quote
+      getQuoteItemCount: async function() {
+        try {
+          const items = await this.getQuoteItems();
+          return items.length;
+        } catch (err) {
+          return 0;
+        }
+      },
+      
+      // Get the total price of all items in the quote
+      getQuoteTotal: async function() {
+        try {
+          const items = await this.getQuoteItems();
+          return items.reduce(function(total, item) {
+            return total + (item.totalPrice || 0);
+          }, 0);
+        } catch (err) {
+          return 0;
+        }
+      }
+    };
+        
+    async function loadStoredQuoteData(itemId) {
+      try {
+        const quoteItems = await quoteStore.getQuoteItems();
+        const storedItem = quoteItems.find(function(item) {
+          return item.rentableId === itemId;
+        });
+    
+        if (storedItem) {
+          const quantity = getWixElement("#quantity");
+          const deliverDate = getWixElement("#deliverDate");
+          const pickupDate = getWixElement("#pickupDate");
+          
+          if (!quantity._isNullElement) quantity.value = storedItem.quantity.toString();
+    
+          if (storedItem.deliveryDate && !deliverDate._isNullElement) {
+            deliverDate.value = new Date(storedItem.deliveryDate);
+          }
+          
+          if (storedItem.pickupDate && !pickupDate._isNullElement) {
+            pickupDate.value = new Date(storedItem.pickupDate);
+          }
+    
+          if (storedItem.itemType === "tent") {
+            const stakingAllowed = getWixElement("#stakingAllowed");
+            const setupSurfaceType = getWixElement("#setupSurfaceType");
+            const setupType = getWixElement("#setupType");
+            const sidewalls = getWixElement("#sidewalls");
+            
+            if (storedItem.stakingAllowed && !stakingAllowed._isNullElement) {
+              stakingAllowed.value = storedItem.stakingAllowed;
+            }
+            
+            if (storedItem.setupSurfaceType && !setupSurfaceType._isNullElement) {
+              setupSurfaceType.value = storedItem.setupSurfaceType;
+            }
+            
+            if (storedItem.setupType && !setupType._isNullElement) {
+              setupType.value = storedItem.setupType;
+            }
+            
+            if (storedItem.sidewalls && storedItem.sidewalls.length > 0 && !sidewalls._isNullElement) {
+              sidewalls.value = "With Sidewalls";
+    
+              selectedSidewalls = storedItem.sidewalls;
+              selectedSidewalls.forEach(function(sw) {
+                const side = sw.side;
+                const type = sw.name.includes("Window") ? "windows" : "blockout";
+                selectedSidewallsByType[side] = type;
+              });
+              updateAllSidewallImages();
+            } else if (!sidewalls._isNullElement) {
+              sidewalls.value = "No Sidewalls";
+            }
+          } else if (storedItem.includeSetupFee !== undefined) {
+            // Handle chair/table setup fee option
+            const setupFeeOption = getWixElement("#setupFeeOption");
+            if (!setupFeeOption._isNullElement) {
+              setupFeeOption.value = storedItem.includeSetupFee ? "with-setup" : "no-setup";
+              updatePricing();
+            }
+          }
+    
+          const addToEvent = getWixElement("#addToEvent");
+          const itemTotal = getWixElement("#itemTotal");
+          
+          addToEvent.label = "Update Event";
+          itemTotal.show();
+          itemTotal.expand();
+    
+          await updateSurchargeDisplay();
+          await checkQuoteReadiness();
+        }
+      } catch (err) {}
+    }
+    
+    // Calculate total price for all sidewalls
+    function calculateSidewallsTotal(sidewalls, quantity) {
+      if (!sidewalls || !sidewalls.length) return 0;
+      
+      return sidewalls.reduce(function(total, sidewall) {
+        return total + (sidewall.pricePerPanel || 0);
+      }, 0) * quantity;
+    }
+    
+    // Calculate setup fee based on radio button selection
+    function calculateSetupFee(itemData, quantity) {
+      // Check if setup fee is selected
+      if (!isSetupFeeSelected()) return 0;
+      
+      // Use custom setup fee from CMS if available
+      if (itemData.setupFeeAmount && !isNaN(itemData.setupFeeAmount)) {
+        return itemData.setupFeeAmount * quantity;
+      }
+      
+      // Otherwise use default based on category
+      const category = itemData.category || [];
+      const isChair = Array.isArray(category) && 
+        category.some(cat => cat.toLowerCase().includes('chair'));
+      const isTable = Array.isArray(category) && 
+        category.some(cat => cat.toLowerCase().includes('table'));
+      
+      if (isChair) return 2.00 * quantity;  // $2.00 per chair
+      if (isTable) return 5.00 * quantity;  // $5.00 per table
+      
+      return 3.00 * quantity; // Default fallback for other items with setup fee
+    }
+    
+    // Update pricing based on setup fee selection
+    async function updatePricing() {
+      try {
+        const quantity = getWixElement("#quantity");
+        const quantityValue = !quantity._isNullElement ? parseInt(quantity.value, 10) || 1 : 1;
+        const deliverDate = getWixElement("#deliverDate");
+        const pickupDate = getWixElement("#pickupDate");
+        const deliveryDate = !deliverDate._isNullElement ? deliverDate.value : null;
+        const pickupDateValue = !pickupDate._isNullElement ? pickupDate.value : null;
+        
+        // Make sure we have the price from CMS
+        const itemPrice = tentData?.pricePerDay || 0;
+        
+        // For tents - calculate with surcharges
+        if (Array.isArray(tentData?.category) && 
+            tentData.category.some(cat => cat === "Tent" || cat === "tent")) {
+          const setupType = getWixElement("#setupType");
+          const setupSurfaceType = getWixElement("#setupSurfaceType");
+          const sidewalls = getWixElement("#sidewalls");
+          
+          const setupTypeValue = !setupType._isNullElement ? setupType.value : null;
+          const surfaceTypeValue = !setupSurfaceType._isNullElement ? setupSurfaceType.value : null;
+          const hasSidewalls = !sidewalls._isNullElement ? sidewalls.value === "With Sidewalls" : false;
+          
+          // Calculate rental days
+          let rentalDays = 1;
+          try {
+            rentalDays = pricingCalculator.calculateRentalDays(deliveryDate, pickupDateValue);
+          } catch (err) {
+            showContactUsError("Error calculating rental days");
+            return;
+          }
+          
+          // Calculate surcharge
+          let surcharge = 0;
+          if (setupTypeValue && surfaceTypeValue) {
+            try {
+              surcharge = await pricingCalculator.calculateSurcharge(
+                tentId, surfaceTypeValue, setupTypeValue, hasSidewalls
+              );
+            } catch (err) {
+              showContactUsError("Error calculating setup surcharge");
+              return;
+            }
+          }
+          
+          // Calculate total price
+          try {
+            const pricingResult = pricingCalculator.calculateItemTotal(
+              tentData,
+              quantityValue,
+              selectedSidewalls,
+              rentalDays,
+              surcharge
+            );
+            
+            updatePriceDisplay(pricingResult);
+          } catch (err) {
+            showContactUsError("Error calculating total price");
+            return;
+          }
+        }
+        // For chairs/tables - calculate with optional setup fee
+        else if (tentData?.category && 
+                (tentData.category.some(cat => cat === "Chair" || cat === "chair") || 
+                 tentData.category.some(cat => cat === "Table" || cat === "table"))) {
+          
+          // Ensure the radio button is set up
+          const setupFeeOption = getWixElement("#setupFeeOption");
+          if (!setupFeeOption._isNullElement && (!setupFeeOption.options || setupFeeOption.options.length < 2)) {
+            setupChairTableElements();
+          }
+          
+          // Fixed price per event
+          const basePrice = itemPrice * quantityValue;
+          
+          // Add setup fee if selected
+          const setupFee = calculateSetupFee(tentData, quantityValue);
+          
+          const totalPrice = basePrice + setupFee;
+          
+          const pricingResult = {
+            totalPrice: totalPrice,
+            setupFee: setupFee,
+            basePrice: basePrice
+          };
+          
+          updatePriceDisplay(pricingResult);
+        }
+        // For other items - simple calculation
+        else {
+          let rentalDays = 1;
+          try {
+            rentalDays = deliveryDate && pickupDateValue ? 
+              pricingCalculator.calculateRentalDays(deliveryDate, pickupDateValue) : 1;
+          } catch (err) {
+            showContactUsError("Error calculating rental days");
+            return;
+          }
+              
+          const pricingResult = {
+            totalPrice: itemPrice * quantityValue * rentalDays
+          };
+          
+          updatePriceDisplay(pricingResult);
+        }
+      } catch (err) {
+        showContactUsError("Error calculating price");
+      }
+    }
+    
+    // New function to show contact us error
+    function showContactUsError(errorMessage) {
+      const itemTotal = getWixElement("#itemTotal");
+      if (!itemTotal._isNullElement) {
+        itemTotal.text = "Please contact us for pricing assistance";
+        itemTotal.show();
+        itemTotal.expand();
+      }
+      
+      // Disable the Add to Event button
+      const addToEvent = getWixElement("#addToEvent");
+      if (!addToEvent._isNullElement) {
+        addToEvent.disable();
+        addToEvent.label = "Contact Us for Pricing";
+        
+        // Optional: Make the button redirect to contact page when clicked
+        addToEvent.onClick(() => {
+          wixLocation.to("/contact");
+        });
+      }
+      
+      console.error(errorMessage);
+    }
+    
+    // Generate a human-readable configuration summary
+    function generateConfigSummary(itemData, config) {
+      const summary = [];
+      
+      if (config.isTent) {
+        summary.push(`${itemData.tentWidth}x${itemData.tentLength} ${itemData.name}`);
+        
+        if (config.hasSidewalls) {
+          const sidewallCount = selectedSidewalls.length;
+          summary.push(`${sidewallCount} sidewall${sidewallCount !== 1 ? 's' : ''}`);
+        }
+        
+        if (config.setupType) {
+          summary.push(`${config.setupType} setup`);
+        }
+        
+        if (config.surfaceType) {
+          summary.push(`on ${config.surfaceType}`);
+        }
+      } else {
+        summary.push(itemData.name);
+        
+        if (config.includesSetup) {
+          summary.push("with setup/takedown");
+        }
+      }
+      
+      return summary.join(", ");
+    }
+    
+    // Show success message using the Add to Event button
+    function showSuccessMessage(itemName) {
+      try {
+        const addToEventButton = getWixElement("#addToEvent");
+        if (!addToEventButton._isNullElement) {
+          // Store the original button label
+          const originalLabel = addToEventButton.label;
+          
+          // Change button appearance to indicate success
+          addToEventButton.label = "✓ Added to Quote!";
+          
+          // Optionally disable the button temporarily to prevent double-clicks
+          addToEventButton.disable();
+          
+          // Reset button after a delay
+          setTimeout(() => {
+            addToEventButton.label = originalLabel;
+            addToEventButton.enable();
+          }, 2000);
+        }
+      } catch (e) {}
+      
+      // Try to navigate to quote summary
+      try {
+        setTimeout(() => {
+          wixLocation.to("/quote-summary");
+        }, 1000);
+      } catch (e) {}
+    }
+    
+    // Show error message using the Add to Event button
+    function showErrorMessage(message) {
+      try {
+        const addToEventButton = getWixElement("#addToEvent");
+        if (!addToEventButton._isNullElement) {
+          // Store the original button label
+          const originalLabel = addToEventButton.label || "Add to Event";
+          
+          // Change button appearance to indicate error
+          addToEventButton.label = "⚠️ Error";
+          
+          // Reset button after a delay
+          setTimeout(() => {
+            if (addToEventButton && typeof addToEventButton.label === 'string') {
+              addToEventButton.label = originalLabel;
+            }
+            if (addToEventButton && typeof addToEventButton.enable === 'function') {
+              addToEventButton.enable();
+            }
+          }, 3000);
+        }
+      } catch (e) {}
+    }
+    
+    // Initialize View Quote button
+    function initViewQuoteButton() {
+      const viewQuoteButton = getWixElement("#viewQuoteButton");
+      if (!viewQuoteButton._isNullElement) {
+        viewQuoteButton.onClick(() => {
+          wixLocation.to("/quote-summary");
+        });
+        
+        // Check if there are items in the quote
+        quoteStore.getQuoteItems().then(items => {
+          if (items && items.length > 0) {
+            // Show the number of items in the quote
+            viewQuoteButton.label = `View Quote (${items.length})`;
+            viewQuoteButton.show();
+          } else {
+            viewQuoteButton.hide();
+          }
+        });
+      }
+    }
+    
+    // Update quote item count display
+    async function updateQuoteItemCount() {
+      const quoteCountElement = getWixElement("#quoteItemCount");
+      if (!quoteCountElement._isNullElement) {
+        const items = await quoteStore.getQuoteItems();
+        if (items && items.length > 0) {
+          quoteCountElement.text = `${items.length} item${items.length !== 1 ? 's' : ''} in quote`;
+          quoteCountElement.show();
+        } else {
+          quoteCountElement.hide();
+        }
+      }
+    }
+    
+    // Add to event handler
+    async function addToEventHandler() {
+      try {
+        // Disable button to prevent multiple clicks
+        const addToEventButton = getWixElement("#addToEvent");
+        addToEventButton.disable();
+        addToEventButton.label = "Processing...";
+        
+        const quantity = getWixElement("#quantity");
+        const deliverDate = getWixElement("#deliverDate");
+        const pickupDate = getWixElement("#pickupDate");
+        
+        const quantityValue = !quantity._isNullElement ? parseInt(quantity.value, 10) : 0;
+        const deliveryDate = !deliverDate._isNullElement ? deliverDate.value : null;
+        const pickupDateValue = !pickupDate._isNullElement ? pickupDate.value : null;
+    
+        if (!quantityValue || isNaN(quantityValue) || quantityValue <= 0) {
+          showErrorMessage("Please enter a valid quantity greater than 0");
+          addToEventButton.enable();
+          addToEventButton.label = "Add to Event";
+          return;
+        }
+        
+        if (!deliveryDate || !pickupDateValue) {
+          showErrorMessage("Please select both delivery and pickup dates");
+          addToEventButton.enable();
+          addToEventButton.label = "Add to Event";
+          return;
+        }
+    
+        if (!tentData || !tentData._id) {
+          showErrorMessage("Item data is missing or incomplete. Please try again.");
+          addToEventButton.enable();
+          addToEventButton.label = "Add to Event";
+          return;
+        }
+    
+        const isTentCategory = Array.isArray(tentData.category) && 
+          (tentData.category.includes("Tent") || tentData.category.includes("tent"));
+            
+        const isChairOrTable = tentData.category && 
+          (tentData.category.includes("Chair") || tentData.category.includes("Table") || 
+           tentData.category.includes("chair") || tentData.category.includes("table"));
+             
+        // Calculate rental days
+        let rentalDays = 1;
+        try {
+          rentalDays = pricingCalculator.calculateRentalDays(deliveryDate, pickupDateValue);
+        } catch (err) {
+          showErrorMessage("Error calculating rental days. Please try again.");
+          addToEventButton.enable();
+          addToEventButton.label = "Add to Event";
+          return;
+        }
+        
+        // Calculate pricing
+        let pricingResult;
+        try {
+          pricingResult = await calculateFinalPricing(
+            tentData, 
+            quantityValue, 
+            selectedSidewalls, 
+            rentalDays, 
+            selectedSurcharge,
+            isChairOrTable
+          );
+        } catch (err) {
+          showErrorMessage("Error calculating price. Please try again.");
+          addToEventButton.enable();
+          addToEventButton.label = "Add to Event";
+          return;
+        }
+    
+        const stakingAllowed = getWixElement("#stakingAllowed");
+        const setupSurfaceType = getWixElement("#setupSurfaceType");
+        const setupType = getWixElement("#setupType");
+        const sidewalls = getWixElement("#sidewalls");
+    
+        // Check if this item requires a custom quote
+        let requiresCustomQuote = false;
+        let customQuoteReason = "";
+        
+        // Check for "Not Sure" setup type
+        if (isTentCategory && !setupType._isNullElement && setupType.value === "Not Sure") {
+          requiresCustomQuote = true;
+          customQuoteReason = "Setup type is uncertain";
+        }
+        
+        // Check if the pricing result indicates a custom quote is needed
+        if (pricingResult.requiresCustomQuote) {
+          requiresCustomQuote = true;
+          customQuoteReason = pricingResult.message || "Custom pricing required";
+        }
+    
+        // Create a complete item object with ALL necessary data
+        const itemForQuote = {
+          rentableId: tentId,
+          name: tentData.name,
+          image: tentData.image,
+          quantity: quantityValue,
+          deliveryDate: deliveryDate,
+          pickupDate: pickupDateValue,
+          rentalDays: rentalDays,
+          price: tentData.price || tentData.pricePerDay || 0,
+          totalPrice: pricingResult.totalPrice,
+          surcharge: selectedSurcharge,
+          itemType: tentData.itemType || (isTentCategory ? "tent" : isChairOrTable ? "furniture" : "other"),
+          
+          // Item configuration details
+          sidewalls: (isTentCategory && !sidewalls._isNullElement && sidewalls.value === "With Sidewalls") ? selectedSidewalls : [],
+          stakingAllowed: isTentCategory && !stakingAllowed._isNullElement ? stakingAllowed.value : null,
+          setupSurfaceType: isTentCategory && !setupSurfaceType._isNullElement ? setupSurfaceType.value : null,
+          setupType: isTentCategory && !setupType._isNullElement ? setupType.value : null,
+          includeSetupFee: isSetupFeeSelected(),
+          setupFeeAmount: calculateSetupFee(tentData, 1), // Per-item amount
+          
+          // Custom quote information
+          requiresCustomQuote: requiresCustomQuote,
+          customQuoteReason: customQuoteReason,
+          
+          // Pricing breakdown for quote summary
+          pricingBreakdown: {
+            basePrice: pricingResult.basePrice || (tentData.price * quantityValue),
+            sidewallsPrice: pricingResult.sidewallsPrice || calculateSidewallsTotal(selectedSidewalls, quantityValue),
+            setupFee: pricingResult.setupFee || (isChairOrTable ? calculateSetupFee(tentData, quantityValue) : 0),
+            surchargeAmount: pricingResult.surchargeAmount || (selectedSurcharge * quantityValue),
+            discounts: pricingResult.discounts || {}
+          },
+          
+          // Configuration summary for display
+          configSummary: generateConfigSummary(tentData, {
+            isTent: isTentCategory,
+            hasSidewalls: !sidewalls._isNullElement && sidewalls.value === "With Sidewalls",
+            setupType: !setupType._isNullElement ? setupType.value : null,
+            surfaceType: !setupSurfaceType._isNullElement ? setupSurfaceType.value : null,
+            includesSetup: isSetupFeeSelected()
+          }),
+          
+          // Timestamp for sorting
+          addedOn: new Date().toISOString()
+        };
+    
+        console.log("Saving item to quote:", itemForQuote);
+    
+        // Save to quote store
+        try {
+          await quoteStore.addOrUpdateQuoteItem(itemForQuote);
+          console.log("Item saved to quote successfully");
+          
+          // Update quote item count
+          await updateQuoteItemCount();
+          
+          // Update View Quote button
+          initViewQuoteButton();
+          
+          // Check if any items in the quote require custom pricing
+          const allQuoteItems = await quoteStore.getQuoteItems();
+          const anyRequiresCustomQuote = allQuoteItems.some(item => item.requiresCustomQuote);
+          
+          // Store this information for the quote summary page
+          wixStorageLocal.setItem('quoteRequiresCustomPricing', anyRequiresCustomQuote.toString());
+          
+          // Show success message before redirecting
+          showSuccessMessage(itemForQuote.name);
+          
+          // Navigate to quote summary
+          console.log("Redirecting to quote summary page...");
+          setTimeout(() => {
+            wixLocation.to("/quote-summary");
+          }, 1000);
+        } catch (err) {
+          console.error("Error saving to quote:", err);
+          showErrorMessage("Failed to add item to quote. Please try again.");
+          addToEventButton.enable();
+          addToEventButton.label = "Add to Event";
+        }
+      } catch (err) {
+        console.error("Error in addToEventHandler:", err);
+        // Show error message to user
+        showErrorMessage("Failed to add item to quote. Please try again.");
+        
+        // Re-enable button
+        const addToEventButton = getWixElement("#addToEvent");
+        addToEventButton.enable();
+        addToEventButton.label = "Add to Event";
+      }
+    }
+    
+    // Helper function to calculate final pricing
+    async function calculateFinalPricing(itemData, quantity, sidewalls, rentalDays, surcharge, isChairOrTable) {
+      // For tents
+      if (Array.isArray(itemData.category) && 
+          itemData.category.some(cat => cat === "Tent" || cat === "tent")) {
+        try {
+          // Get the pricing from the backend
+          const pricing = pricingCalculator.calculateItemTotal(
+            itemData, quantity, sidewalls, rentalDays, surcharge
+          );
+          
+          // If the setup type is "Not Sure", mark it as requiring a custom quote
+          const setupType = getWixElement("#setupType");
+          if (!setupType._isNullElement && setupType.value === "Not Sure") {
+            return {
+              ...pricing,
+              requiresCustomQuote: true,
+              message: "Custom quote required for uncertain setup type"
+            };
+          }
+          
+          return pricing;
+        } catch (err) {
+          console.error("Error in backend pricing calculation:", err);
+          return {
+            requiresCustomQuote: true,
+            message: "Custom quote required due to pricing calculation error",
+            totalPrice: 0,
+            basePrice: 0,
+            sidewallsPrice: 0,
+            surchargeAmount: 0
+          };
+        }
+      }
+      // For chairs/tables
+      else if (isChairOrTable) {
+        const basePrice = (itemData.price || itemData.pricePerDay || 0) * quantity;
+        const setupFee = calculateSetupFee(itemData, quantity);
+        
+        return {
+          requiresCustomQuote: false,
+          totalPrice: basePrice + setupFee,
+          basePrice: basePrice,
+          setupFee: setupFee
+        };
+      }
+      // For other items
+      else {
+        const basePrice = (itemData.price || itemData.pricePerDay || 0) * quantity * rentalDays;
+        
+        return {
+          requiresCustomQuote: false,
+          totalPrice: basePrice,
+          basePrice: basePrice
+        };
+      }
+    }
+    // Update the price display with breakdown
+    function updatePriceDisplay(pricingResult) {
+      try {
+        const itemTotal = getWixElement("#itemTotal");
+        const setupFeeText = getWixElement("#setupFeeText");
+        
+        // Get additional text elements for price breakdown
+        const basePriceText = getWixElement("#basePriceText");
+        const setupPriceText = getWixElement("#setupPriceText");
+        const sidewallPriceText = getWixElement("#sidewallPriceText");
+        
+        // Handle null or undefined pricingResult
+        if (!pricingResult) {
+          if (!itemTotal._isNullElement) {
+            itemTotal.text = "Error calculating price";
+            itemTotal.show();
+            itemTotal.expand();
+          }
+          
+          // Hide breakdown elements
+          if (!basePriceText._isNullElement) basePriceText.hide();
+          if (!setupPriceText._isNullElement) setupPriceText.hide();
+          if (!sidewallPriceText._isNullElement) sidewallPriceText.hide();
+          return;
+        }
+        
+        if (pricingResult.requiresCustomQuote) {
+          if (!itemTotal._isNullElement) {
+            itemTotal.text = pricingResult.message || "Custom quote required";
+            itemTotal.show();
+            itemTotal.expand();
+          }
+          
+          // Hide breakdown elements
+          if (!basePriceText._isNullElement) basePriceText.hide();
+          if (!setupPriceText._isNullElement) setupPriceText.hide();
+          if (!sidewallPriceText._isNullElement) sidewallPriceText.hide();
+          return;
+        }
+        
+        // Ensure totalPrice is a number
+        const totalPrice = typeof pricingResult.totalPrice === 'number' ? 
+          pricingResult.totalPrice : 0;
+        
+        // Update total price with simple text
+        if (!itemTotal._isNullElement) {
+          itemTotal.text = `Total: $${totalPrice.toFixed(2)}`;
+          itemTotal.show();
+          itemTotal.expand();
+        }
+        
+        // For tents, show breakdown in separate text elements
+        if (Array.isArray(tentData?.category) && 
+            tentData.category.some(cat => cat === "Tent" || cat === "tent")) {
+          
+          const basePrice = pricingResult.basePrice || tentData.calculatedPrice?.basePrice || 0;
+          const surcharge = pricingResult.surchargeAmount || tentData.calculatedPrice?.surchargeAmount || 0;
+          const sidewallsPrice = pricingResult.sidewallsPrice || tentData.calculatedPrice?.sidewallPrice || 0;
+          
+          // Show/hide base price text
+          if (!basePriceText._isNullElement) {
+            basePriceText.text = `Base: $${basePrice.toFixed(2)}`;
+            if (basePrice > 0) {
+              basePriceText.show();
+              basePriceText.expand();
+            } else {
+              basePriceText.hide();
+              basePriceText.collapse();
+            }
+          }
+          
+          // Show/hide setup price text
+          if (!setupPriceText._isNullElement) {
+            setupPriceText.text = `Setup: $${surcharge.toFixed(2)}`;
+            if (surcharge > 0) {
+              setupPriceText.show();
+              setupPriceText.expand();
+            } else {
+              setupPriceText.hide();
+              setupPriceText.collapse();
+            }
+          }
+          
+          // Show/hide sidewall price text
+          if (!sidewallPriceText._isNullElement) {
+            sidewallPriceText.text = `Sidewalls: $${sidewallsPrice.toFixed(2)}`;
+            if (sidewallsPrice > 0) {
+              sidewallPriceText.show();
+              sidewallPriceText.expand();
+            } else {
+              sidewallPriceText.hide();
+              sidewallPriceText.collapse();
+            }
+          }
+        } else {
+          // Hide breakdown elements for non-tents
+          if (!basePriceText._isNullElement) basePriceText.hide();
+          if (!setupPriceText._isNullElement) setupPriceText.hide();
+          if (!sidewallPriceText._isNullElement) sidewallPriceText.hide();
+        }
+        
+        // Show setup fee breakdown for chairs/tables
+        if (!setupFeeText._isNullElement && pricingResult.setupFee !== undefined) {
+          const setupFee = typeof pricingResult.setupFee === 'number' ? 
+            pricingResult.setupFee : 0;
+            
+          if (setupFee > 0) {
+            setupFeeText.text = `Setup/Takedown: $${setupFee.toFixed(2)}`;
+            setupFeeText.show();
+            setupFeeText.expand();
+          } else {
+            setupFeeText.hide();
+            setupFeeText.collapse();
+          }
+        }
+      } catch (error) {
+        try {
+          const itemTotal = getWixElement("#itemTotal");
+          if (!itemTotal._isNullElement) {
+            itemTotal.text = "Error calculating price";
+            itemTotal.show();
+            itemTotal.expand();
+          }
+        } catch (e) {}
+      }
+    }
+
+// Calculate tent price using CMS data
+async function calculateTentPrice(tentData, quantityValue, deliveryDate, pickupDateValue, setupTypeValue, surfaceTypeValue, hasSidewalls, selectedSidewalls) {
+  try {
+    // Ensure all inputs are properly converted to numbers
+    quantityValue = Number(quantityValue) || 1;
+    
+    // 1. Calculate rental days
+    let rentalDays = 1;
+    if (deliveryDate && pickupDateValue) {
+      try {
+        // Make sure to await the result
+        rentalDays = await pricingCalculator.calculateRentalDays(deliveryDate, pickupDateValue);
+        rentalDays = Number(rentalDays) || 1;
+      } catch (err) {
+        console.error("Error calculating rental days:", err);
+        rentalDays = 1; // Default to 1 day on error
+      }
+    }
+    
+    console.log("Rental days calculated:", rentalDays);
+    
+    // 2. Get base price for tent rental (price per day * days * quantity)
+    const pricePerDay = Number(tentData?.pricePerDay || 0);
+    console.log("pricePerDay:", pricePerDay);
+    
+    const basePrice = pricePerDay * rentalDays * quantityValue;
+    console.log("basePrice calculation:", { pricePerDay, rentalDays, quantityValue, result: basePrice });
+    
+    // 3. Calculate sidewall price if applicable
+    let sidewallPrice = 0;
+    if (hasSidewalls && selectedSidewalls && selectedSidewalls.length > 0) {
+      // Calculate each sidewall individually based on its own price
+      sidewallPrice = selectedSidewalls.reduce((total, sidewall) => {
+        const panelPrice = Number(sidewall?.pricePerPanel || 0);
+        console.log("sidewall panel price:", panelPrice);
+        return total + panelPrice;
+      }, 0) * quantityValue;
+      
+      console.log("sidewallPrice calculation:", { 
+        selectedSidewalls: selectedSidewalls.map(sw => ({ name: sw.name, price: sw.pricePerPanel })),
+        quantityValue, 
+        result: sidewallPrice 
+      });
+    }
+    
+    // 4. Calculate setup surcharge based on CMS data
+    let setupSurcharge = 0;
+    if (setupTypeValue && surfaceTypeValue) {
+      try {
+        // Get per-tent surcharge from backend
+        const perTentSurcharge = await pricingCalculator.calculateSurcharge(
+          tentData._id, 
+          surfaceTypeValue, 
+          setupTypeValue, 
+          hasSidewalls
+        );
+        
+        console.log("perTentSurcharge from backend:", perTentSurcharge);
+        
+        // Multiply by quantity
+        setupSurcharge = Number(perTentSurcharge || 0) * quantityValue;
+        console.log("setupSurcharge calculation:", { perTentSurcharge, quantityValue, result: setupSurcharge });
+      } catch (err) {
+        console.error("Error calculating surcharge:", err);
+        setupSurcharge = 0;
+      }
+    }
+    
+    // 5. Calculate total price
+    const totalPrice = basePrice + sidewallPrice + setupSurcharge;
+    console.log("totalPrice calculation:", { basePrice, sidewallPrice, setupSurcharge, result: totalPrice });
+    
+    // Return complete pricing breakdown with safety checks
+    return {
+      totalPrice: isNaN(totalPrice) ? 0 : totalPrice,
+      basePrice: isNaN(basePrice) ? 0 : basePrice,
+      sidewallsPrice: isNaN(sidewallPrice) ? 0 : sidewallPrice,
+      surchargeAmount: isNaN(setupSurcharge) ? 0 : setupSurcharge,
+      rentalDays: rentalDays
+    };
+  } catch (err) {
+    console.error("Error calculating tent price:", err);
+    return {
+      totalPrice: 0,
+      basePrice: 0,
+      sidewallsPrice: 0,
+      surchargeAmount: 0,
+      rentalDays: 1
+    };
+  }
+}
+
+// Modified updateSurchargeDisplay function to use CMS data
+async function updateSurchargeDisplay() {
+  try {
+    const isTent = Array.isArray(tentData?.category) && 
+      (tentData.category.includes("Tent") || tentData.category.includes("tent"));
+      
+    const isChairOrTable = tentData?.category && 
+      (tentData.category.includes("Chair") || tentData.category.includes("Table") ||
+       tentData.category.includes("chair") || tentData.category.includes("table"));
+    
+    const quantity = getWixElement("#quantity");
+    const deliverDate = getWixElement("#deliverDate");
+    const pickupDate = getWixElement("#pickupDate");
+    const setupSurfaceType = getWixElement("#setupSurfaceType");
+    const setupType = getWixElement("#setupType");
+    const sidewalls = getWixElement("#sidewalls");
+    const itemTotal = getWixElement("#itemTotal");
+    
+    // Check if itemTotal exists before using it
+    if (itemTotal._isNullElement) {
+      console.error("itemTotal element not found");
+      return;
+    }
+    
+    const quantityValue = !quantity._isNullElement ? parseInt(quantity.value, 10) || 1 : 1;
+    const deliveryDate = !deliverDate._isNullElement ? deliverDate.value : null;
+    const pickupDateValue = !pickupDate._isNullElement ? pickupDate.value : null;
+    
+    let totalPrice = 0;
+    let surchargeAmount = 0;
+    let basePrice = 0;
+    let sidewallPrice = 0;
+    let setupFee = 0;
+
+    // Debug tentData
+    console.log("tentData in updateSurchargeDisplay:", {
+      id: tentData?._id,
+      name: tentData?.name,
+      pricePerDay: tentData?.pricePerDay,
+      category: tentData?.category
+    });
+
+    // For tents - calculate with surcharges
+    if (isTent) {
+      // Get required values
+      const setupTypeValue = !setupType._isNullElement ? setupType.value : null;
+      const surfaceTypeValue = !setupSurfaceType._isNullElement ? setupSurfaceType.value : null;
+      const hasSidewalls = !sidewalls._isNullElement ? sidewalls.value === "With Sidewalls" : false;
+      
+      console.log("Tent setup values:", { setupTypeValue, surfaceTypeValue, hasSidewalls });
+      
+      if (setupTypeValue && surfaceTypeValue) {
+        try {
+          // Special handling for "Not Sure" setup type
+          if (setupTypeValue === "Not Sure") {
+            // Calculate base price without surcharge
+            let rentalDays = 1;
+            if (deliveryDate && pickupDateValue) {
+              try {
+                rentalDays = await pricingCalculator.calculateRentalDays(deliveryDate, pickupDateValue);
+                rentalDays = Number(rentalDays) || 1;
+              } catch (err) {
+                console.error("Error calculating rental days:", err);
+              }
+            }
+            
+            basePrice = Number(tentData?.pricePerDay || 0) * rentalDays * quantityValue;
+            
+            // Calculate sidewall price if applicable
+            if (hasSidewalls && selectedSidewalls && selectedSidewalls.length > 0) {
+              sidewallPrice = selectedSidewalls.reduce((total, sidewall) => {
+                return total + Number(sidewall?.pricePerPanel || 0);
+              }, 0) * quantityValue;
+            }
+            
+            totalPrice = basePrice + sidewallPrice;
+            
+            // Display message for "Not Sure" setup type
+            itemTotal.text = "Contact us for a quote";
+          } else {
+            // Normal calculation for other setup types
+            const pricingResult = await calculateTentPrice(
+              tentData,
+              quantityValue,
+              deliveryDate,
+              pickupDateValue,
+              setupTypeValue,
+              surfaceTypeValue,
+              hasSidewalls,
+              selectedSidewalls
+            );
+            
+            console.log("pricingResult:", pricingResult);
+            
+            // Store the calculated values
+            selectedSurcharge = (pricingResult.surchargeAmount || 0) / quantityValue; // Per unit surcharge
+            totalPrice = pricingResult.totalPrice || 0;
+            basePrice = pricingResult.basePrice || 0;
+            sidewallPrice = pricingResult.sidewallsPrice || 0;
+            
+            // Only display the total price, no breakdown
+            itemTotal.text = `Total: $${totalPrice.toFixed(2)}`;
+            
+            console.log("Final price values:", {
+              basePrice,
+              sidewallPrice,
+              surchargeAmount: pricingResult.surchargeAmount,
+              totalPrice,
+              rentalDays: pricingResult.rentalDays
+            });
+          }
+        } catch (err) {
+          console.error("Error calculating tent price:", err);
+          itemTotal.text = "Error calculating price";
+          return;
+        }
+      } else {
+        // Basic calculation if setup options aren't selected
+        if (deliveryDate && pickupDateValue) {
+          try {
+            const rentalDays = await pricingCalculator.calculateRentalDays(deliveryDate, pickupDateValue);
+            basePrice = Number(tentData?.pricePerDay || 0) * quantityValue * Number(rentalDays || 1);
+          } catch (err) {
+            basePrice = Number(tentData?.pricePerDay || 0) * quantityValue;
+          }
+        } else {
+          basePrice = Number(tentData?.pricePerDay || 0) * quantityValue;
+        }
+        
+        totalPrice = basePrice;
+        itemTotal.text = `Total: $${totalPrice.toFixed(2)}`;
+      }
+    }
+    // For chairs/tables - event-based pricing with setup fee
+    else if (isChairOrTable) {
+      // Fixed price per event
+      basePrice = Number(tentData?.pricePerDay || 0) * quantityValue;
+      
+      // Add setup fee if selected
+      setupFee = Number(calculateSetupFee(tentData, quantityValue) || 0);
+      
+      totalPrice = basePrice + setupFee;
+      
+      itemTotal.text = `Total: $${totalPrice.toFixed(2)}`;
+      
+      // Show setup fee breakdown
+      const setupFeeText = getWixElement("#setupFeeText");
+      if (!setupFeeText._isNullElement) {
+        if (setupFee > 0) {
+          setupFeeText.text = `Setup/Takedown: $${setupFee.toFixed(2)}`;
+          // Only call show/expand if they exist
+          if (typeof setupFeeText.show === 'function') {
+            setupFeeText.show();
+          }
+          if (typeof setupFeeText.expand === 'function') {
+            setupFeeText.expand();
+          }
+        } else {
+          // Only call hide/collapse if they exist
+          if (typeof setupFeeText.hide === 'function') {
+            setupFeeText.hide();
+          }
+          if (typeof setupFeeText.collapse === 'function') {
+            setupFeeText.collapse();
+          }
+        }
+      }
+      
+      // Make sure setup fee options are visible - check if safeShowElements exists
+      if (setupFee > 0 && typeof safeShowElements === 'function') {
+        safeShowElements(["#setupFeeSection", "#setupFeeOption", "#setupFeeText"]);
+      }
+    }
+    // For other items - simple daily pricing
+    else {
+      if (deliveryDate && pickupDateValue) {
+        try {
+          const rentalDays = await pricingCalculator.calculateRentalDays(deliveryDate, pickupDateValue);
+          totalPrice = Number(tentData?.pricePerDay || 0) * quantityValue * Number(rentalDays || 1);
+        } catch (err) {
+          console.error("Error calculating rental days:", err);
+          itemTotal.text = "Error calculating price";
+          return;
+        }
+      } else {
+        totalPrice = Number(tentData?.pricePerDay || 0) * quantityValue;
+      }
+      
+      itemTotal.text = `Total: $${totalPrice.toFixed(2)}`;
+    }
+
+    // Only call show/expand if they exist
+    if (typeof itemTotal.show === 'function') {
+      itemTotal.show();
+    }
+    if (typeof itemTotal.expand === 'function') {
+      itemTotal.expand();
+    }
+    
+    // Store the calculated components for later use
+    tentData.calculatedPrice = {
+      basePrice: basePrice,
+      sidewallPrice: sidewallPrice,
+      setupFee: setupFee,
+      surchargeAmount: selectedSurcharge * quantityValue,
+      totalPrice: totalPrice
+    };
+    
+  } catch (err) {
+    console.error("Error in updateSurchargeDisplay:", err);
+    // Use a safer approach to display error message
+    try {
+      const itemTotal = getWixElement("#itemTotal");
+      if (!itemTotal._isNullElement) {
+        itemTotal.text = "Error calculating price";
+      }
+    } catch (displayErr) {
+      console.error("Error displaying error message:", displayErr);
+    }
+  }
+}
+
+
+    
+
+    
+    // Helper function to display contact us message
+    function displayContactUsMessage(message) {
+      // Check if showContactUsError exists and use it
+      if (typeof showContactUsError === 'function') {
+        showContactUsError(message);
+        return;
+      }
+      
+      // Otherwise use this implementation
+      const itemTotal = getWixElement("#itemTotal");
+      if (!itemTotal._isNullElement) {
+        itemTotal.text = message || "Please contact us for pricing assistance";
+        itemTotal.show();
+        itemTotal.expand();
+      }
+      
+      // Disable the Add to Event button
+      const addToEvent = getWixElement("#addToEvent");
+      if (!addToEvent._isNullElement) {
+        addToEvent.disable();
+        addToEvent.label = "Contact Us for Pricing";
+        
+        // Optional: Make the button redirect to contact page when clicked
+        addToEvent.onClick(() => {
+          wixLocation.to("/contact");
+        });
+      }
+    }
+    
+    // Check if all required fields are filled and enable/disable the Add to Event button
+    async function checkQuoteReadiness() {
+      try {
+        const quantity = getWixElement("#quantity");
+        const deliverDate = getWixElement("#deliverDate");
+        const pickupDate = getWixElement("#pickupDate");
+        const setupSurfaceType = getWixElement("#setupSurfaceType");
+        const stakingAllowed = getWixElement("#stakingAllowed");
+        const setupType = getWixElement("#setupType");
+        const addToEvent = getWixElement("#addToEvent");
+        
+        const quantityValue = !quantity._isNullElement ? parseInt(quantity.value, 10) : 0;
+        const deliveryDate = !deliverDate._isNullElement ? deliverDate.value : null;
+        const pickupDateValue = !pickupDate._isNullElement ? pickupDate.value : null;
+        
+        const isTent = Array.isArray(tentData?.category) && 
+          (tentData.category.includes("Tent") || tentData.category.includes("tent"));
+    
+        // Basic requirements for all items
+        let isReady = !!(quantityValue && !isNaN(quantityValue) && deliveryDate && pickupDateValue);
+    
+        // Additional requirements for tents
+        if (isTent) {
+          const hasSurfaceType = !setupSurfaceType._isNullElement && setupSurfaceType.value;
+          const hasStakingAllowed = !stakingAllowed._isNullElement && stakingAllowed.value;
+          const hasSetupType = !setupType._isNullElement && setupType.value;
+          
+          isReady = isReady && hasSurfaceType && hasStakingAllowed && hasSetupType;
+        }
+    
+        // Enable/disable button and update label
+        if (isReady) {
+          addToEvent.enable();
+          
+          // Check if item is already in quote to determine button label
+          try {
+            const quoteItems = await quoteStore.getQuoteItems();
+            const existingItem = quoteItems.find(function(item) {
+              return item.rentableId === tentId;
+            });
+            
+            addToEvent.label = existingItem ? "Update Event" : "Add to Event";
+          } catch (err) {
+            addToEvent.label = "Add to Event";
+          }
+        } else {
+          addToEvent.disable();
+          addToEvent.label = "Configure Item";
+        }
+      } catch (err) {
+        const addToEvent = getWixElement("#addToEvent");
+        addToEvent.disable();
+        addToEvent.label = "Error";
+      }
+    }
